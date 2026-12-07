@@ -1,7 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import 'mobile_workflows.dart';
 import 'models.dart';
+import 'services/serpost_api.dart';
 
+const _clientesApiBaseUrl = String.fromEnvironment(
+  'SERPOST_API_BASE_URL',
+  defaultValue: 'http://100.100.93.87:8081',
+);
 const _navy = Color(0xFF123456);
 const _navyDark = Color(0xFF0B2745);
 const _red = Color(0xFFD52B35);
@@ -14,7 +22,9 @@ void main() {
 }
 
 class SerpostApp extends StatelessWidget {
-  const SerpostApp({super.key});
+  const SerpostApp({super.key, this.serpostApi});
+
+  final SerpostApi? serpostApi;
 
   @override
   Widget build(BuildContext context) {
@@ -78,13 +88,15 @@ class SerpostApp extends StatelessWidget {
           ),
         ),
       ),
-      home: const SerpostShell(),
+      home: SerpostShell(serpostApi: serpostApi),
     );
   }
 }
 
 class SerpostShell extends StatefulWidget {
-  const SerpostShell({super.key});
+  const SerpostShell({super.key, this.serpostApi});
+
+  final SerpostApi? serpostApi;
 
   @override
   State<SerpostShell> createState() => _SerpostShellState();
@@ -92,10 +104,18 @@ class SerpostShell extends StatefulWidget {
 
 class _SerpostShellState extends State<SerpostShell> {
   final SerpostStore _store = SerpostStore();
+  late final SerpostApi _serpostApi;
   int _tab = 0;
 
   @override
+  void initState() {
+    super.initState();
+    _serpostApi = widget.serpostApi ?? SerpostApi(baseUrl: _clientesApiBaseUrl);
+  }
+
+  @override
   void dispose() {
+    _serpostApi.close();
     _store.dispose();
     super.dispose();
   }
@@ -161,14 +181,13 @@ class _SerpostShellState extends State<SerpostShell> {
           index: _tab,
           children: [
             HomePage(
-              store: _store,
+              api: _serpostApi,
               onSelectTab: (index) => setState(() => _tab = index),
-              onOpenAdmin: _openAdmin,
             ),
-            ClientsPage(store: _store),
-            ShipmentsPage(store: _store),
-            RatesPaymentsPage(store: _store),
-            GuidesPage(store: _store),
+            ClientsPage(api: _serpostApi),
+            BackendShipmentsPage(api: _serpostApi),
+            BackendOperationsPage(api: _serpostApi),
+            BackendToolsPage(api: _serpostApi),
           ],
         ),
         bottomNavigationBar: NavigationBar(
@@ -191,14 +210,14 @@ class _SerpostShellState extends State<SerpostShell> {
               label: 'Envíos',
             ),
             NavigationDestination(
-              icon: Icon(Icons.receipt_long_outlined),
-              selectedIcon: Icon(Icons.receipt_long_rounded),
-              label: 'Boletas',
+              icon: Icon(Icons.account_tree_outlined),
+              selectedIcon: Icon(Icons.account_tree_rounded),
+              label: 'Procesos',
             ),
             NavigationDestination(
-              icon: Icon(Icons.location_searching_outlined),
-              selectedIcon: Icon(Icons.location_searching_rounded),
-              label: 'Guías',
+              icon: Icon(Icons.grid_view_outlined),
+              selectedIcon: Icon(Icons.grid_view_rounded),
+              label: 'Más',
             ),
           ],
         ),
@@ -207,166 +226,313 @@ class _SerpostShellState extends State<SerpostShell> {
   }
 }
 
-class HomePage extends StatelessWidget {
-  const HomePage({
-    required this.store,
-    required this.onSelectTab,
-    required this.onOpenAdmin,
-    super.key,
-  });
+class HomePage extends StatefulWidget {
+  const HomePage({required this.api, required this.onSelectTab, super.key});
 
-  final SerpostStore store;
+  final SerpostApi api;
   final ValueChanged<int> onSelectTab;
-  final VoidCallback onOpenAdmin;
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage> {
+  List<Map<String, dynamic>>? _clients;
+  List<Map<String, dynamic>>? _shipments;
+  DateTime? _lastUpdated;
+  Timer? _refreshTimer;
+  String? _error;
+  bool _loading = true;
+  bool _requestInProgress = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+    _refreshTimer = Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => _refresh(),
+    );
+  }
+
+  @override
+  void dispose() {
+    _refreshTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    if (_requestInProgress) return;
+    _requestInProgress = true;
+    try {
+      final clients = await widget.api.listarClientes();
+      final shipments = await widget.api.listarEnvios();
+      if (!mounted) return;
+      setState(() {
+        _clients = clients;
+        _shipments = shipments;
+        _lastUpdated = DateTime.now();
+        _error = null;
+        _loading = false;
+      });
+    } on ApiException catch (error) {
+      _setError(error.toString());
+    } on ApiConnectionException catch (error) {
+      _setError(error.toString());
+    } on FormatException catch (error) {
+      _setError(error.message);
+    } finally {
+      _requestInProgress = false;
+      if (mounted && _loading) setState(() => _loading = false);
+    }
+  }
+
+  void _setError(String message) {
+    if (!mounted) return;
+    setState(() {
+      _error = message;
+      _loading = false;
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
-    final unpaid = store.shipments.where((shipment) => !shipment.isPaid).length;
-    final activeGuides = store.shipments
-        .where(
-          (shipment) =>
-              shipment.guideCode != null &&
-              shipment.trackingStatus != 'Entregado',
-        )
+    final shipments = _shipments;
+    final clients = _clients;
+    final tariffed = shipments
+        ?.where((shipment) => shipment['tarifa_total'] is num)
         .length;
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(18, 22, 18, 28),
-      children: [
-        Text(
-          'Hola, equipo Serpost',
-          style: Theme.of(context).textTheme.headlineSmall?.copyWith(
-            color: _navyDark,
-            fontWeight: FontWeight.w800,
+    final withoutTariff = shipments == null || tariffed == null
+        ? null
+        : shipments.length - tariffed;
+
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(18, 22, 18, 28),
+        children: [
+          Text(
+            'Hola, equipo Serpost',
+            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+              color: _navyDark,
+              fontWeight: FontWeight.w800,
+            ),
           ),
-        ),
-        const SizedBox(height: 5),
-        const Text(
-          'Gestiona la operación postal desde tu móvil.',
-          style: TextStyle(color: _muted),
-        ),
-        const SizedBox(height: 19),
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: const Color(0xFFFFF3E8),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: const Color(0xFFF3D5B8)),
+          const SizedBox(height: 5),
+          const Text(
+            'Gestiona la operación postal desde tu móvil.',
+            style: TextStyle(color: _muted),
           ),
-          child: const Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          const SizedBox(height: 14),
+          Row(
             children: [
-              Icon(Icons.info_outline_rounded, color: Color(0xFF9A5B1D)),
-              SizedBox(width: 10),
+              Icon(
+                _error == null ? Icons.cloud_done_outlined : Icons.cloud_off,
+                size: 18,
+                color: _error == null ? _green : _red,
+              ),
+              const SizedBox(width: 7),
               Expanded(
                 child: Text(
-                  'Modo demo local: puedes probar los flujos con datos de ejemplo. '
-                  'Los cambios no se sincronizan con el backend ni se conservan al cerrar la app.',
-                  style: TextStyle(
-                    color: Color(0xFF754514),
-                    height: 1.35,
-                    fontSize: 12,
-                  ),
+                  _lastUpdated == null
+                      ? (_loading
+                            ? 'Consultando el backend…'
+                            : 'Datos del backend no disponibles')
+                      : 'Backend · actualizado ${_formatTime(_lastUpdated!)} · '
+                            'cada 30 s',
+                  style: const TextStyle(color: _muted, fontSize: 11),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Actualizar datos',
+                onPressed: _requestInProgress ? null : _refresh,
+                icon: _requestInProgress
+                    ? const SizedBox.square(
+                        dimension: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh_rounded),
+              ),
+            ],
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF1F0),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                _lastUpdated == null
+                    ? 'No se pudieron cargar los datos: $_error'
+                    : 'No se pudo actualizar. Se muestran los últimos datos '
+                          'recibidos: $_error',
+                style: const TextStyle(color: Color(0xFF9F242B), fontSize: 12),
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: _MetricCard(
+                  label: 'Clientes',
+                  value: _countLabel(clients?.length),
+                  valueKey: const Key('dashboard-clients-count'),
+                  icon: Icons.people_alt_rounded,
+                  tint: const Color(0xFFEAF1FC),
+                  onTap: () => widget.onSelectTab(1),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _MetricCard(
+                  label: 'Envíos',
+                  value: _countLabel(shipments?.length),
+                  valueKey: const Key('dashboard-shipments-count'),
+                  icon: Icons.inventory_2_rounded,
+                  tint: const Color(0xFFFFEBEC),
+                  onTap: () => widget.onSelectTab(2),
                 ),
               ),
             ],
           ),
-        ),
-        const SizedBox(height: 20),
-        Row(
-          children: [
-            Expanded(
-              child: _MetricCard(
-                label: 'Clientes',
-                value: '${store.clients.length}',
-                icon: Icons.people_alt_rounded,
-                tint: const Color(0xFFEAF1FC),
-                onTap: () => onSelectTab(1),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: _MetricCard(
+                  label: 'Tarifados',
+                  value: _countLabel(tariffed),
+                  valueKey: const Key('dashboard-tariffed-count'),
+                  icon: Icons.receipt_long_rounded,
+                  tint: const Color(0xFFFFF3E2),
+                  onTap: () => widget.onSelectTab(3),
+                ),
               ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _MetricCard(
-                label: 'Envíos',
-                value: '${store.shipments.length}',
-                icon: Icons.inventory_2_rounded,
-                tint: const Color(0xFFFFEBEC),
-                onTap: () => onSelectTab(2),
+              const SizedBox(width: 10),
+              Expanded(
+                child: _MetricCard(
+                  label: 'Por tarifar',
+                  value: _countLabel(withoutTariff),
+                  valueKey: const Key('dashboard-pending-tariff-count'),
+                  icon: Icons.price_change_outlined,
+                  tint: const Color(0xFFE4F4EF),
+                  onTap: () => widget.onSelectTab(3),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
+          const SizedBox(height: 24),
+          const _SectionHeading(
+            title: 'Accesos rápidos',
+            subtitle: 'Continúa con una tarea',
+          ),
+          const SizedBox(height: 12),
+          _QuickAction(
+            icon: Icons.person_add_alt_1_rounded,
+            title: 'Registrar cliente',
+            subtitle: 'Crea o actualiza un remitente o destinatario',
+            onTap: () => widget.onSelectTab(1),
+          ),
+          const SizedBox(height: 9),
+          _QuickAction(
+            icon: Icons.add_box_rounded,
+            title: 'Crear envío',
+            subtitle: 'Registra un paquete en el backend',
+            onTap: () => widget.onSelectTab(2),
+          ),
+          const SizedBox(height: 9),
+          _QuickAction(
+            icon: Icons.calculate_rounded,
+            title: 'Cotizar y cobrar',
+            subtitle: 'Calcula la tarifa y registra el pago',
+            onTap: () => widget.onSelectTab(3),
+          ),
+          const SizedBox(height: 24),
+          _SectionHeading(
+            title: 'Envíos del backend',
+            subtitle: shipments == null
+                ? 'Se mostrarán al conectar con el servicio'
+                : '${shipments.length} registros compartidos',
+          ),
+          const SizedBox(height: 12),
+          if (shipments == null || shipments.isEmpty)
+            _DashboardInfoCard(
+              title: shipments == null ? 'Datos no disponibles' : 'Sin envíos',
+              message: shipments == null
+                  ? 'Desliza hacia abajo para volver a consultar.'
+                  : 'Los nuevos envíos aparecerán aquí al sincronizar.',
+            )
+          else
+            ...shipments.take(3).map(_BackendShipmentCard.new),
+        ],
+      ),
+    );
+  }
+}
+
+String _countLabel(int? value) => value?.toString() ?? '—';
+
+String _formatTime(DateTime value) =>
+    '${value.hour.toString().padLeft(2, '0')}:'
+    '${value.minute.toString().padLeft(2, '0')}:'
+    '${value.second.toString().padLeft(2, '0')}';
+
+class _BackendShipmentCard extends StatelessWidget {
+  const _BackendShipmentCard(this.shipment);
+
+  final Map<String, dynamic> shipment;
+
+  @override
+  Widget build(BuildContext context) {
+    final content = shipment['contenido']?.toString();
+    final total = shipment['tarifa_total'];
+    final totalText = total == null
+        ? 'Sin tarifa'
+        : '$total ${shipment['moneda'] ?? ''}';
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 9),
+      child: Card(
+        child: ListTile(
+          leading: const CircleAvatar(
+            backgroundColor: Color(0xFFEAF1FC),
+            child: Icon(Icons.local_shipping_outlined, color: _navy),
+          ),
+          title: Text(
+            content == null || content.isEmpty ? 'Envío' : content,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+          subtitle: Text(
+            '${shipment['origen'] ?? '—'} → ${shipment['destino'] ?? '—'}\n'
+            '${shipment['estado'] ?? 'Sin estado'} · $totalText',
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
+          isThreeLine: true,
         ),
-        const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: _MetricCard(
-                label: 'Por cobrar',
-                value: '$unpaid',
-                icon: Icons.payments_rounded,
-                tint: const Color(0xFFFFF3E2),
-                onTap: () => onSelectTab(3),
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _MetricCard(
-                label: 'Guías activas',
-                value: '$activeGuides',
-                icon: Icons.route_rounded,
-                tint: const Color(0xFFE4F4EF),
-                onTap: () => onSelectTab(4),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 24),
-        const _SectionHeading(
-          title: 'Accesos rápidos',
-          subtitle: 'Continúa con una tarea',
-        ),
-        const SizedBox(height: 12),
-        _QuickAction(
-          icon: Icons.person_add_alt_1_rounded,
-          title: 'Registrar cliente',
-          subtitle: 'Crea o actualiza un remitente o destinatario',
-          onTap: () => onSelectTab(1),
-        ),
-        const SizedBox(height: 9),
-        _QuickAction(
-          icon: Icons.add_box_rounded,
-          title: 'Crear envío',
-          subtitle: 'Cotiza el servicio y registra un nuevo paquete',
-          onTap: () => onSelectTab(2),
-        ),
-        const SizedBox(height: 9),
-        _QuickAction(
-          icon: Icons.calculate_rounded,
-          title: 'Cotizar y cobrar',
-          subtitle: 'Calcula la tarifa y registra el pago',
-          onTap: () => onSelectTab(3),
-        ),
-        const SizedBox(height: 9),
-        _QuickAction(
-          icon: Icons.settings_suggest_rounded,
-          title: 'Reglas del servicio',
-          subtitle: 'Configura tarifas, peso máximo e IGV',
-          onTap: onOpenAdmin,
-        ),
-        const SizedBox(height: 24),
-        _SectionHeading(
-          title: 'Actividad reciente',
-          subtitle: '${store.shipments.length} envíos registrados',
-        ),
-        const SizedBox(height: 12),
-        ...store.shipments
-            .take(3)
-            .map(
-              (shipment) => Padding(
-                padding: const EdgeInsets.only(bottom: 9),
-                child: _ShipmentSummaryCard(shipment: shipment),
-              ),
-            ),
-      ],
+      ),
+    );
+  }
+}
+
+class _DashboardInfoCard extends StatelessWidget {
+  const _DashboardInfoCard({required this.title, required this.message});
+
+  final String title;
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      child: ListTile(
+        leading: const Icon(Icons.info_outline, color: _navy),
+        title: Text(title),
+        subtitle: Text(message),
+      ),
     );
   }
 }
@@ -375,6 +541,7 @@ class _MetricCard extends StatelessWidget {
   const _MetricCard({
     required this.label,
     required this.value,
+    this.valueKey,
     required this.icon,
     required this.tint,
     required this.onTap,
@@ -382,6 +549,7 @@ class _MetricCard extends StatelessWidget {
 
   final String label;
   final String value;
+  final Key? valueKey;
   final IconData icon;
   final Color tint;
   final VoidCallback onTap;
@@ -409,6 +577,7 @@ class _MetricCard extends StatelessWidget {
               const SizedBox(height: 13),
               Text(
                 value,
+                key: valueKey,
                 style: const TextStyle(
                   fontSize: 23,
                   height: 1,
@@ -497,9 +666,9 @@ class _SectionHeading extends StatelessWidget {
 }
 
 class ClientsPage extends StatefulWidget {
-  const ClientsPage({required this.store, super.key});
+  const ClientsPage({required this.api, super.key});
 
-  final SerpostStore store;
+  final SerpostApi api;
 
   @override
   State<ClientsPage> createState() => _ClientsPageState();
@@ -507,11 +676,54 @@ class ClientsPage extends StatefulWidget {
 
 class _ClientsPageState extends State<ClientsPage> {
   final TextEditingController _search = TextEditingController();
+  List<PostalClient> _clients = [];
+  bool _isLoading = true;
+  String? _loadError;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadClients();
+  }
 
   @override
   void dispose() {
     _search.dispose();
     super.dispose();
+  }
+
+  Future<bool> _loadClients() async {
+    setState(() {
+      _isLoading = true;
+      _loadError = null;
+    });
+
+    try {
+      final clients = (await widget.api.listarClientes())
+          .map(PostalClient.fromApiJson)
+          .toList(growable: false);
+      if (!mounted) return false;
+      setState(() {
+        _clients = clients;
+        _isLoading = false;
+      });
+      return true;
+    } on ApiException catch (error) {
+      return _setLoadError(error.toString());
+    } on ApiConnectionException catch (error) {
+      return _setLoadError(error.toString());
+    } on FormatException catch (error) {
+      return _setLoadError('Respuesta inválida del backend: ${error.message}');
+    }
+  }
+
+  bool _setLoadError(String message) {
+    if (!mounted) return false;
+    setState(() {
+      _isLoading = false;
+      _loadError = message;
+    });
+    return false;
   }
 
   Future<void> _openEditor({PostalClient? client}) async {
@@ -521,22 +733,32 @@ class _ClientsPageState extends State<ClientsPage> {
     );
     if (draft == null || !mounted) return;
     try {
-      widget.store.saveClient(
-        id: client?.id,
-        documentType: draft.documentType,
-        documentNumber: draft.documentNumber,
-        name: draft.name,
-        phone: draft.phone,
-        address: draft.address,
-        email: draft.email,
-        role: draft.role,
-      );
+      final response = client == null
+          ? await widget.api.registrarCliente(draft.toApiRequest())
+          : await widget.api.actualizarCliente(client.id, draft.toApiRequest());
+      if (response['id_cliente'] is! String) {
+        throw const FormatException(
+          'El backend no devolvió el identificador del cliente.',
+        );
+      }
+
+      final refreshed = await _loadClients();
+      if (!mounted) return;
       _showMessage(
         context,
-        client == null ? 'Cliente registrado.' : 'Cliente actualizado.',
+        refreshed
+            ? client == null
+                  ? 'Cliente registrado.'
+                  : 'Cliente actualizado.'
+            : 'El cambio se guardó, pero no se pudo actualizar la lista.',
+        error: !refreshed,
       );
-    } on ArgumentError catch (error) {
-      _showMessage(context, error.message.toString(), error: true);
+    } on ApiException catch (error) {
+      _showMessage(context, error.toString(), error: true);
+    } on ApiConnectionException catch (error) {
+      _showMessage(context, error.toString(), error: true);
+    } on FormatException catch (error) {
+      _showMessage(context, error.message, error: true);
     }
   }
 
@@ -561,70 +783,93 @@ class _ClientsPageState extends State<ClientsPage> {
     );
     if (confirmed != true || !mounted) return;
     try {
-      widget.store.deleteClient(client.id);
+      await widget.api.eliminarCliente(client.id);
+      if (!mounted) return;
+      setState(() {
+        _clients.removeWhere((existing) => existing.id == client.id);
+      });
       _showMessage(context, 'Cliente eliminado.');
-    } on StateError catch (error) {
-      _showMessage(context, error.message.toString(), error: true);
+    } on ApiException catch (error) {
+      _showMessage(context, error.toString(), error: true);
+    } on ApiConnectionException catch (error) {
+      _showMessage(context, error.toString(), error: true);
     }
   }
 
   @override
   Widget build(BuildContext context) {
     final query = _search.text.trim().toLowerCase();
-    final clients = widget.store.clients.where((client) {
+    final clients = _clients.where((client) {
       return client.name.toLowerCase().contains(query) ||
           client.documentNumber.toLowerCase().contains(query) ||
           client.email.toLowerCase().contains(query);
     }).toList();
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(18, 20, 18, 24),
-      children: [
-        _PageHeading(
-          title: 'Clientes',
-          subtitle: 'Administra remitentes y destinatarios.',
-          action: FilledButton.icon(
-            onPressed: () => _openEditor(),
-            icon: const Icon(Icons.add, size: 18),
-            label: const Text('Nuevo'),
-          ),
-        ),
-        const SizedBox(height: 15),
-        TextField(
-          controller: _search,
-          onChanged: (_) => setState(() {}),
-          decoration: const InputDecoration(
-            prefixIcon: Icon(Icons.search_rounded),
-            hintText: 'Buscar por nombre, documento o correo',
-          ),
-        ),
-        const SizedBox(height: 13),
-        Text(
-          '${clients.length} clientes',
-          style: const TextStyle(
-            color: _muted,
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 9),
-        if (clients.isEmpty)
-          const _EmptyState(
-            icon: Icons.person_search_rounded,
-            title: 'No encontramos clientes',
-            message: 'Prueba otra búsqueda o registra un cliente nuevo.',
-          )
-        else
-          ...clients.map(
-            (client) => Padding(
-              padding: const EdgeInsets.only(bottom: 10),
-              child: _ClientCard(
-                client: client,
-                onEdit: () => _openEditor(client: client),
-                onDelete: () => _deleteClient(client),
-              ),
+    return RefreshIndicator(
+      onRefresh: () async {
+        await _loadClients();
+      },
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(18, 20, 18, 24),
+        children: [
+          _PageHeading(
+            title: 'Clientes',
+            subtitle: 'Administra remitentes y destinatarios.',
+            action: FilledButton.icon(
+              onPressed: () => _openEditor(),
+              icon: const Icon(Icons.add, size: 18),
+              label: const Text('Nuevo'),
             ),
           ),
-      ],
+          const SizedBox(height: 15),
+          TextField(
+            controller: _search,
+            onChanged: (_) => setState(() {}),
+            decoration: const InputDecoration(
+              prefixIcon: Icon(Icons.search_rounded),
+              hintText: 'Buscar por nombre, documento o correo',
+            ),
+          ),
+          const SizedBox(height: 13),
+          Text(
+            '${clients.length} clientes',
+            style: const TextStyle(
+              color: _muted,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          const SizedBox(height: 9),
+          if (_loadError != null)
+            _EmptyState(
+              icon: Icons.cloud_off_rounded,
+              title: 'No se pudieron cargar los clientes',
+              message: '${_loadError!}\nDesliza hacia abajo para reintentar.',
+            )
+          else if (_isLoading && _clients.isEmpty)
+            const Padding(
+              padding: EdgeInsets.all(28),
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (clients.isEmpty)
+            const _EmptyState(
+              icon: Icons.person_search_rounded,
+              title: 'No encontramos clientes',
+              message: 'Prueba otra búsqueda o registra un cliente nuevo.',
+            )
+          else
+            ...clients.map(
+              (client) => Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: _ClientCard(
+                  client: client,
+                  onEdit: () => _openEditor(client: client),
+                  onDelete: () => _deleteClient(client),
+                ),
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -700,6 +945,19 @@ class _ClientCard extends StatelessWidget {
             _InfoLine(icon: Icons.mail_outline_rounded, text: client.email),
             const SizedBox(height: 7),
             _InfoLine(icon: Icons.location_on_outlined, text: client.address),
+            const SizedBox(height: 7),
+            Row(
+              children: [
+                const Icon(Icons.fingerprint, size: 15, color: _muted),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: SelectableText(
+                    client.id,
+                    style: const TextStyle(color: _muted, fontSize: 11),
+                  ),
+                ),
+              ],
+            ),
           ],
         ),
       ),
@@ -803,22 +1061,10 @@ class ShipmentsPage extends StatelessWidget {
   }
 }
 
-class _ShipmentSummaryCard extends StatelessWidget {
-  const _ShipmentSummaryCard({required this.shipment});
-
-  final PostalShipment shipment;
-
-  @override
-  Widget build(BuildContext context) {
-    return _ShipmentCard(shipment: shipment, compact: true);
-  }
-}
-
 class _ShipmentCard extends StatelessWidget {
-  const _ShipmentCard({required this.shipment, this.compact = false});
+  const _ShipmentCard({required this.shipment});
 
   final PostalShipment shipment;
-  final bool compact;
 
   @override
   Widget build(BuildContext context) {
@@ -867,20 +1113,16 @@ class _ShipmentCard extends StatelessWidget {
               icon: Icons.route_outlined,
               text: '${shipment.origin}  →  ${shipment.destination}',
             ),
-            if (!compact) ...[
-              const SizedBox(height: 10),
-              Wrap(
-                spacing: 7,
-                runSpacing: 7,
-                children: [
-                  _DetailChip(label: shipment.service),
-                  _DetailChip(
-                    label: '${shipment.weight.toStringAsFixed(1)} kg',
-                  ),
-                  _DetailChip(label: shipment.content),
-                ],
-              ),
-            ],
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 7,
+              runSpacing: 7,
+              children: [
+                _DetailChip(label: shipment.service),
+                _DetailChip(label: '${shipment.weight.toStringAsFixed(1)} kg'),
+                _DetailChip(label: shipment.content),
+              ],
+            ),
             const SizedBox(height: 10),
             Row(
               children: [
@@ -1549,13 +1791,13 @@ class _AdminPageState extends State<AdminPage> {
           const SizedBox(height: 16),
           Card(
             child: ListTile(
-              leading: const Icon(Icons.cloud_off_rounded, color: _red),
+              leading: const Icon(Icons.cloud_outlined, color: _green),
               title: const Text(
-                'Sin conexión al backend',
+                'Integración de clientes con el backend',
                 style: TextStyle(fontWeight: FontWeight.w700),
               ),
               subtitle: const Text(
-                'Conectar esta app con el servicio REST será el siguiente paso.',
+                'Otros módulos todavía usan datos locales de demostración.',
                 style: TextStyle(fontSize: 12),
               ),
             ),
@@ -1635,6 +1877,10 @@ class _ClientEditorDialogState extends State<ClientEditorDialog> {
                     value: 'CE',
                     child: Text('Carné de extranjería'),
                   ),
+                  DropdownMenuItem(
+                    value: 'PASAPORTE',
+                    child: Text('Pasaporte'),
+                  ),
                 ],
                 onChanged: (value) {
                   if (value != null) setState(() => _documentType = value);
@@ -1660,9 +1906,10 @@ class _ClientEditorDialogState extends State<ClientEditorDialog> {
               const SizedBox(height: 11),
               TextFormField(
                 controller: _phone,
-                validator: _required,
                 keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(labelText: 'Teléfono'),
+                decoration: const InputDecoration(
+                  labelText: 'Teléfono (opcional)',
+                ),
               ),
               const SizedBox(height: 11),
               TextFormField(
@@ -1674,15 +1921,13 @@ class _ClientEditorDialogState extends State<ClientEditorDialog> {
               TextFormField(
                 controller: _email,
                 validator: (value) {
-                  if (value == null || value.trim().isEmpty) {
-                    return 'Campo obligatorio.';
-                  }
+                  if (value == null || value.trim().isEmpty) return null;
                   if (!value.contains('@')) return 'Ingresa un correo válido.';
                   return null;
                 },
                 keyboardType: TextInputType.emailAddress,
                 decoration: const InputDecoration(
-                  labelText: 'Correo electrónico',
+                  labelText: 'Correo electrónico (opcional)',
                 ),
               ),
               const SizedBox(height: 11),
@@ -1698,7 +1943,6 @@ class _ClientEditorDialogState extends State<ClientEditorDialog> {
                     value: 'Destinatario',
                     child: Text('Destinatario'),
                   ),
-                  DropdownMenuItem(value: 'Ambos', child: Text('Ambos')),
                 ],
                 onChanged: (value) {
                   if (value != null) setState(() => _role = value);
@@ -1971,6 +2215,16 @@ class _ClientDraft {
   final String address;
   final String email;
   final String role;
+
+  Map<String, dynamic> toApiRequest() => PostalClient.apiRequest(
+    documentType: documentType,
+    documentNumber: documentNumber,
+    name: name,
+    phone: phone,
+    address: address,
+    email: email,
+    role: role,
+  );
 }
 
 class _ShipmentDraft {

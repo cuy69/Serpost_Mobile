@@ -20,6 +20,80 @@ class PostalClient {
   final String address;
   final String email;
   final String role;
+
+  factory PostalClient.fromApiJson(Map<String, dynamic> json) {
+    return PostalClient(
+      id: _requiredApiString(json, 'id_cliente'),
+      documentType: _requiredApiString(json, 'tipo_documento'),
+      documentNumber: _requiredApiString(json, 'numero_documento'),
+      name: _requiredApiString(json, 'nombres'),
+      phone: _optionalApiString(json, 'telefono'),
+      address: _requiredApiString(json, 'direccion'),
+      email: _optionalApiString(json, 'correo'),
+      role: switch (_requiredApiString(json, 'rol').toLowerCase()) {
+        'remitente' => 'Remitente',
+        'destinatario' => 'Destinatario',
+        final value => throw FormatException(
+          'Rol de cliente no reconocido: $value.',
+        ),
+      },
+    );
+  }
+
+  Map<String, dynamic> toApiRequest() => apiRequest(
+    documentType: documentType,
+    documentNumber: documentNumber,
+    name: name,
+    phone: phone,
+    address: address,
+    email: email,
+    role: role,
+  );
+
+  static Map<String, dynamic> apiRequest({
+    required String documentType,
+    required String documentNumber,
+    required String name,
+    required String phone,
+    required String address,
+    required String email,
+    required String role,
+  }) {
+    final apiRole = switch (role.toLowerCase()) {
+      'remitente' => 'remitente',
+      'destinatario' => 'destinatario',
+      _ => throw ArgumentError.value(role, 'role', 'Rol de cliente inválido.'),
+    };
+
+    return {
+      'tipo_documento': documentType.toUpperCase(),
+      'numero_documento': documentNumber.trim(),
+      'nombres': name.trim(),
+      'direccion': address.trim(),
+      'telefono': phone.trim().isEmpty ? null : phone.trim(),
+      'correo': email.trim().isEmpty ? null : email.trim(),
+      'rol': apiRole,
+    };
+  }
+
+  static String _requiredApiString(Map<String, dynamic> json, String key) {
+    final value = json[key];
+    if (value is! String) {
+      throw FormatException(
+        'La respuesta de clientes no contiene $key válido.',
+      );
+    }
+    return value;
+  }
+
+  static String _optionalApiString(Map<String, dynamic> json, String key) {
+    final value = json[key];
+    if (value == null) return '';
+    if (value is! String) {
+      throw FormatException('La respuesta de clientes contiene $key inválido.');
+    }
+    return value;
+  }
 }
 
 class ShippingQuote {
